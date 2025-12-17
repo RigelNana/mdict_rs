@@ -1,0 +1,16 @@
+# MDict 配置文件
+
+# 服务端口
+port = 5248
+
+# 词典目录
+mdict_dir = "content"
+
+# 索引目录 (可选，默认在 mdict_dir/.index)
+# index_dir = "content/.index"
+
+# 是否启用资源缓存
+cache_enabled = true
+
+# 缓存大小 (MB)
+cache_size_mb = 100

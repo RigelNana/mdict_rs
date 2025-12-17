@@ -1,0 +1,42 @@
+# 依赖和构建产物
+target/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Git
+.git/
+.gitignore
+
+# IDE 和编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 调试和日志
+*.log
+*.pdb
+
+# 本地配置
+.env
+.env.local
+.env.*.local
+
+# 临时文件
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+
+# 测试和文档
+tests/
+docs/
+*.md
+!README.md
+
+# 词典数据（需要挂载）
+content/
+*.mdx
+*.mdd

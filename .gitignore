@@ -1,0 +1,28 @@
+# Build outputs
+/target/
+
+# Generated files
+*.db
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local
+
+# Index files
+content/.index/
