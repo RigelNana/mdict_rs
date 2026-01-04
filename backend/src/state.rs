@@ -17,8 +17,7 @@ pub struct AppState {
 impl AppState {
     /// Create new application state
     pub async fn new(config: &AppConfig) -> anyhow::Result<Self> {
-        // Ensure directories exist
-        std::fs::create_dir_all(&config.mdict_dir)?;
+        // Ensure index directory exists (mdict_dir may be read-only)
         std::fs::create_dir_all(config.get_index_dir())?;
 
         // Initialize services

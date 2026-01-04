@@ -90,7 +90,8 @@ impl AppConfig {
     /// Get the application database path
     pub fn get_app_db_path(&self) -> PathBuf {
         self.app_db.clone().unwrap_or_else(|| {
-            self.mdict_dir.join("mdict_app.db")
+            // Put app database in index directory to avoid writing to potentially read-only mdict_dir
+            self.get_index_dir().join("mdict_app.db")
         })
     }
 
