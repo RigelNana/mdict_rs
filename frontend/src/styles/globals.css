@@ -53,9 +53,24 @@
   * {
     @apply border-border;
   }
+  
+  html {
+    @apply h-full;
+    /* 使用 dvh 支持移动端动态视口高度 */
+    height: 100dvh;
+  }
+  
+  body, #root {
+    @apply h-full;
+  }
+  
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased;
     font-feature-settings: "rlig" 1, "calt" 1;
+    /* 防止移动端橡皮筋效果 */
+    overscroll-behavior: none;
+    /* 移动端安全区域 */
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
 }
 

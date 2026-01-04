@@ -6,15 +6,14 @@ use std::path::{Path, PathBuf};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use indicatif::{ProgressBar, ProgressStyle, MultiProgress};
+use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, TableDefinition};
 
 use crate::error::{AppError, Result};
 use super::mdx_parser::{MdxDictionary, MdxIndex};
 use super::mdd_parser::{MddParser, MddIndex as MddIndexEntry, find_mdd_files};
 use super::compression::{CompressionMethod, decompress_block};
-use super::crypto::{EncryptionMethod, decrypt_block, ripemd128};
 
 /// Index database version
 const INDEX_VERSION: &str = "2.0";
@@ -179,49 +178,55 @@ impl IndexBuilder {
 
     /// Build or rebuild the index with progress display
     pub fn build_index(&self) -> Result<()> {
-        let multi_progress = MultiProgress::new();
-        
         // Build MDX index
-        self.build_mdx_index(&multi_progress)?;
+        self.build_mdx_index()?;
 
         // Build MDD indexes in parallel
         if !self.mdd_files.is_empty() {
-            self.build_mdd_indexes_parallel(&multi_progress)?;
+            self.build_mdd_indexes()?;
         }
 
-        multi_progress.clear().ok();
         tracing::info!("Index built for {:?}", self.mdx.path());
         Ok(())
     }
 
     /// Build MDX index with progress bar
-    fn build_mdx_index(&self, multi_progress: &MultiProgress) -> Result<()> {
-        let title = self.mdx.title();
-        let pb = multi_progress.add(ProgressBar::new_spinner());
-        pb.set_style(
-            ProgressStyle::default_spinner()
-                .template("{spinner:.green} [{elapsed_precise}] {msg}")
-                .unwrap()
-        );
-        pb.set_message(format!("Building MDX index: {}", title));
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-
-        // Build index entries
-        let indexes = self.mdx.build_index()?;
+    fn build_mdx_index(&self) -> Result<()> {
+        let title = self.mdx.title().to_string();
         
+        // Create progress bar for parsing phase
+        let pb = ProgressBar::new(100);
         pb.set_style(
             ProgressStyle::default_bar()
                 .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {msg}")
                 .unwrap()
                 .progress_chars("#>-")
         );
-        pb.set_length(indexes.len() as u64);
-        pb.set_message(format!("Saving MDX index: {}", title));
+        pb.set_message(format!("Parsing: {}", title));
+        pb.enable_steady_tick(std::time::Duration::from_millis(80));
+
+        // Build index entries with progress callback
+        let pb_ref = &pb;
+        let indexes = self.mdx.build_index_with_progress(|current, total, msg| {
+            if total > 0 {
+                pb_ref.set_length(total);
+                pb_ref.set_position(current);
+            }
+            pb_ref.set_message(msg.to_string());
+        })?;
+        
+        let entries_count = indexes.len();
+        tracing::info!("Parsed {} entries from {}, saving to database...", entries_count, title);
+        
+        // Update progress bar for saving phase
+        pb.set_length(entries_count as u64);
+        pb.set_position(0);
+        pb.set_message(format!("Saving: {}", title));
 
         // Save to redb
         self.save_mdx_index(&indexes, &pb)?;
         
-        pb.finish_with_message(format!("✓ MDX index complete: {} ({} entries)", title, indexes.len()));
+        pb.finish_with_message(format!("✓ {} ({} entries)", title, entries_count));
         Ok(())
     }
 
@@ -238,6 +243,9 @@ impl IndexBuilder {
         let write_txn = db.begin_write()
             .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // Calculate update interval based on total size (update ~100 times)
+        let update_interval = (indexes.len() / 100).max(1000);
+
         {
             let mut index_table = write_txn.open_table(MDX_INDEX_TABLE)
                 .map_err(|e| AppError::Database(e.to_string()))?;
@@ -246,30 +254,41 @@ impl IndexBuilder {
             let mut meta_table = write_txn.open_table(META_TABLE)
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
+            // Pre-allocate buffer for serialized data
+            let mut serialized_buf = Vec::with_capacity(32);
+            let mut key_buf = String::with_capacity(256);
+
             // Insert indexes
             for (i, idx) in indexes.iter().enumerate() {
-                let serialized = SerializedMdxIndex {
-                    file_pos: idx.file_pos,
-                    compressed_size: idx.compressed_size,
-                    decompressed_size: idx.decompressed_size,
-                    record_block_type: idx.record_block_type,
-                    record_start: idx.record_start,
-                    record_end: idx.record_end,
-                    offset: idx.offset,
-                };
+                // Serialize directly into buffer
+                serialized_buf.clear();
+                serialized_buf.extend_from_slice(&idx.file_pos.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.compressed_size.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.decompressed_size.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.record_block_type.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.record_start.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.record_end.to_le_bytes());
+                serialized_buf.extend_from_slice(&idx.offset.to_le_bytes());
 
-                // Store with lowercase key for case-insensitive lookup
-                let key_lower = idx.key_text.to_lowercase();
-                let key_with_idx = format!("{}:{}", key_lower, i);
+                // Build key string efficiently
+                key_buf.clear();
+                for c in idx.key_text.chars() {
+                    for lc in c.to_lowercase() {
+                        key_buf.push(lc);
+                    }
+                }
+                key_buf.push(':');
+                use std::fmt::Write;
+                write!(&mut key_buf, "{}", i).unwrap();
                 
-                index_table.insert(key_with_idx.as_str(), serialized.to_bytes().as_slice())
+                index_table.insert(key_buf.as_str(), serialized_buf.as_slice())
                     .map_err(|e| AppError::Database(e.to_string()))?;
                 
                 // Store original key for display
                 keys_table.insert(i as u64, idx.key_text.as_str())
                     .map_err(|e| AppError::Database(e.to_string()))?;
 
-                if i % 1000 == 0 {
+                if i % update_interval == 0 {
                     pb.set_position(i as u64);
                 }
             }
@@ -300,7 +319,7 @@ impl IndexBuilder {
     }
 
     /// Build MDD indexes in parallel using rayon
-    fn build_mdd_indexes_parallel(&self, multi_progress: &MultiProgress) -> Result<()> {
+    fn build_mdd_indexes(&self) -> Result<()> {
         // Collect MDD build tasks
         let tasks: Vec<_> = self.mdd_files.iter()
             .zip(&self.mdd_db_paths)
@@ -312,14 +331,14 @@ impl IndexBuilder {
                 .and_then(|s| s.to_str())
                 .unwrap_or("MDD");
             
-            let pb = multi_progress.add(ProgressBar::new_spinner());
+            let pb = ProgressBar::new_spinner();
             pb.set_style(
                 ProgressStyle::default_spinner()
                     .template("{spinner:.blue} [{elapsed_precise}] {msg}")
                     .unwrap()
             );
             pb.set_message(format!("Building MDD index: {}", filename));
-            pb.enable_steady_tick(std::time::Duration::from_millis(100));
+            pb.enable_steady_tick(std::time::Duration::from_millis(80));
 
             match MddParser::open(mdd_path) {
                 Ok(mdd) => {
@@ -562,30 +581,28 @@ impl IndexBuilder {
     }
 
     /// Decode a record block
+    /// 
+    /// Block format:
+    /// - 4 bytes: compression type (little-endian u32: 0=none, 1=lzo, 2=zlib)
+    /// - 4 bytes: adler32 checksum of uncompressed data (big-endian)
+    /// - remaining: compressed data
     fn decode_record_block(&self, block: &[u8], decompressed_size: usize) -> Result<Vec<u8>> {
         if block.len() < 8 {
             return Err(AppError::InvalidMdx("Record block too short".into()));
         }
 
-        let info = u32::from_le_bytes(block[0..4].try_into().unwrap());
-        let compression = (info & 0xf) as u8;
-        let encryption = ((info >> 4) & 0xf) as u8;
-        let encryption_size = ((info >> 8) & 0xff) as usize;
+        // First 4 bytes: compression type (little-endian)
+        let compression_type = u32::from_le_bytes(block[0..4].try_into().unwrap());
+        let compression = (compression_type & 0xff) as u8;
 
-        let adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
+        // Next 4 bytes: Adler32 checksum (for verification, not used here)
+        let _adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
+        
         let data = &block[8..];
 
-        let key = ripemd128(&adler32_bytes).to_vec();
-
-        let decrypted = decrypt_block(
-            data,
-            EncryptionMethod::try_from(encryption)?,
-            encryption_size.min(data.len()),
-            &key,
-        )?;
-
+        // Decompress based on compression method
         let decompressed = decompress_block(
-            &decrypted,
+            data,
             CompressionMethod::try_from(compression)?,
             decompressed_size,
         )?;

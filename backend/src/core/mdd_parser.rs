@@ -11,7 +11,6 @@ use encoding_rs::UTF_16LE;
 
 use crate::error::{AppError, Result};
 use super::compression::{CompressionMethod, decompress_block};
-use super::crypto::{EncryptionMethod, decrypt_block, ripemd128};
 
 /// MDD resource file header
 #[derive(Debug, Clone)]
@@ -347,30 +346,28 @@ impl MddParser {
     }
 
     /// Decode a compressed block
+    /// 
+    /// Block format:
+    /// - 4 bytes: compression type (little-endian u32: 0=none, 1=lzo, 2=zlib)
+    /// - 4 bytes: adler32 checksum of uncompressed data (big-endian)
+    /// - remaining: compressed data
     fn decode_block(&self, block: &[u8], decompressed_size: usize) -> Result<Vec<u8>> {
         if block.len() < 8 {
             return Err(AppError::InvalidMdx("Block too short".into()));
         }
 
-        let info = u32::from_le_bytes(block[0..4].try_into().unwrap());
-        let compression_method = (info & 0xf) as u8;
-        let encryption_method = ((info >> 4) & 0xf) as u8;
-        let encryption_size = ((info >> 8) & 0xff) as usize;
+        // First 4 bytes: compression type (little-endian)
+        let compression_type = u32::from_le_bytes(block[0..4].try_into().unwrap());
+        let compression_method = (compression_type & 0xff) as u8;
 
-        let adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
+        // Next 4 bytes: Adler32 checksum (for verification, not used here)
+        let _adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
+        
         let data = &block[8..];
 
-        let key = ripemd128(&adler32_bytes).to_vec();
-
-        let decrypted = decrypt_block(
-            data,
-            EncryptionMethod::try_from(encryption_method)?,
-            encryption_size.min(data.len()),
-            &key,
-        )?;
-
+        // Decompress based on compression method
         decompress_block(
-            &decrypted,
+            data,
             CompressionMethod::try_from(compression_method)?,
             decompressed_size,
         )

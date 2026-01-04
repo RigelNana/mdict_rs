@@ -12,7 +12,7 @@ use encoding_rs::{UTF_16LE, UTF_8};
 
 use crate::error::{AppError, Result};
 use super::compression::{CompressionMethod, decompress_block};
-use super::crypto::{EncryptionMethod, decrypt_block, ripemd128};
+use super::crypto::{ripemd128, fast_decrypt};
 
 /// MDX file header information
 #[derive(Debug, Clone)]
@@ -206,7 +206,12 @@ impl MdxDictionary {
     }
 
     /// Build index entries from the MDX file
-    pub fn build_index(&self) -> Result<Vec<MdxIndex>> {
+    /// 
+    /// `progress_callback` is called with (current_block, total_blocks) during parsing
+    pub fn build_index_with_progress<F>(&self, mut progress_callback: F) -> Result<Vec<MdxIndex>> 
+    where
+        F: FnMut(u64, u64, &str),
+    {
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(self.key_block_offset))?;
 
@@ -233,6 +238,8 @@ impl MdxDictionary {
             num_key_blocks, num_entries, key_block_info_size, key_block_size
         );
 
+        progress_callback(0, num_key_blocks, "Reading key block info...");
+
         // Read key block info (compressed)
         let mut key_block_info_compressed = vec![0u8; key_block_info_size as usize];
         file.read_exact(&mut key_block_info_compressed)?;
@@ -240,21 +247,25 @@ impl MdxDictionary {
         // Decompress key block info
         let key_block_info = self.decode_key_block_info(&key_block_info_compressed)?;
 
+        progress_callback(0, num_key_blocks, "Reading key blocks...");
+
         // Read key blocks
-        let key_block_start = file.stream_position()?;
+        let _key_block_start = file.stream_position()?;
         let mut key_block_data = vec![0u8; key_block_size as usize];
         file.read_exact(&mut key_block_data)?;
 
         // Record block starts after key blocks
-        let record_block_offset = file.stream_position()?;
+        let _record_block_offset = file.stream_position()?;
 
-        // Parse key blocks to get all keys
-        let keys = self.decode_key_blocks(&key_block_data, &key_block_info)?;
+        // Parse key blocks to get all keys (with progress)
+        let keys = self.decode_key_blocks_with_progress(&key_block_data, &key_block_info, &mut progress_callback)?;
+
+        progress_callback(num_key_blocks, num_key_blocks, "Reading record info...");
 
         // Read record block header
         let num_record_blocks = self.read_number(&mut file)?;
         let _num_entries2 = self.read_number(&mut file)?;
-        let record_block_info_size = self.read_number(&mut file)?;
+        let _record_block_info_size = self.read_number(&mut file)?;
         let _record_block_size = self.read_number(&mut file)?;
 
         // Read record block info
@@ -265,27 +276,66 @@ impl MdxDictionary {
             record_block_info.push((compressed_size, decompressed_size));
         }
 
-        // Build index entries
+        // Build index entries with progress
         let record_data_offset = file.stream_position()?;
-        let indexes = self.build_index_entries(&keys, &record_block_info, record_data_offset)?;
+        let indexes = self.build_index_entries_with_progress(&keys, &record_block_info, record_data_offset, &mut progress_callback)?;
 
         Ok(indexes)
     }
 
+    /// Build index entries from the MDX file (without progress)
+    pub fn build_index(&self) -> Result<Vec<MdxIndex>> {
+        self.build_index_with_progress(|_, _, _| {})
+    }
+
     /// Decode key block info
+    /// 
+    /// For version >= 2.0, the key block info is:
+    /// - 4 bytes: compression type (little-endian)
+    /// - 4 bytes: adler32 checksum (big-endian)
+    /// - remaining: compressed (and possibly encrypted) data
+    /// 
+    /// If header.encrypted has bit 1 set (value 2 or 3), the compressed data
+    /// is encrypted using fast_decrypt with key = ripemd128(adler32 + "\x95\x36\x00\x00")
     fn decode_key_block_info(&self, data: &[u8]) -> Result<Vec<(u64, u64, u64, String, String)>> {
-        // For version >= 2.0, data is zlib compressed
+        // For version >= 2.0, data has compression header
         let decompressed = if self.header.version >= 2.0 {
-            // Check compression flag
-            if data.len() >= 4 && data[0] == 0x02 {
-                // Skip 8 bytes header, decompress rest
-                if data.len() > 8 {
-                    decompress_block(&data[8..], CompressionMethod::Zlib, 0)?
-                } else {
-                    return Err(AppError::InvalidMdx("Key block info too short".into()));
+            if data.len() < 8 {
+                return Err(AppError::InvalidMdx("Key block info too short".into()));
+            }
+            
+            // First 4 bytes: compression type (little-endian)
+            let compression_type = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            let compression_method = (compression_type & 0xff) as u8;
+            
+            // Next 4 bytes: adler32 checksum (big-endian)
+            let adler32_bytes: [u8; 4] = data[4..8].try_into().unwrap();
+            
+            // Remaining data is the compressed (and possibly encrypted) content
+            let mut compressed_data = data[8..].to_vec();
+            
+            // Check if keyword index is encrypted (bit 1 of encrypted flag)
+            // Encrypted=2 or Encrypted=3 means keyword index is encrypted
+            if (self.header.encrypted & 0x02) != 0 {
+                // Derive encryption key: ripemd128(adler32 + "\x95\x36\x00\x00")
+                let mut key_data = Vec::with_capacity(8);
+                key_data.extend_from_slice(&adler32_bytes);
+                key_data.extend_from_slice(&[0x95, 0x36, 0x00, 0x00]);
+                let key = ripemd128(&key_data);
+                
+                // Decrypt using fast_decrypt
+                compressed_data = fast_decrypt(&compressed_data, &key);
+            }
+            
+            // Decompress based on compression method
+            match CompressionMethod::try_from(compression_method)? {
+                CompressionMethod::None => compressed_data,
+                CompressionMethod::Lzo => {
+                    decompress_block(&compressed_data, CompressionMethod::Lzo, 0)?
                 }
-            } else {
-                data.to_vec()
+                CompressionMethod::Zlib => {
+                    decompress_block(&compressed_data, CompressionMethod::Zlib, 0)?
+                }
             }
         } else {
             data.to_vec()
@@ -360,12 +410,15 @@ impl MdxDictionary {
         data: &[u8],
         info: &[(u64, u64, u64, String, String)],
     ) -> Result<Vec<(String, u64)>> {
-        let mut keys = Vec::new();
+        // Pre-calculate total entries for capacity
+        let total_entries: u64 = info.iter().map(|(n, _, _, _, _)| n).sum();
+        let mut keys = Vec::with_capacity(total_entries as usize);
         let mut offset = 0;
         let mut key_id = 0u64;
 
-        for (num_entries, comp_size, decomp_size, _, _) in info {
+        for (block_idx, (num_entries, comp_size, decomp_size, _, _)) in info.iter().enumerate() {
             if offset + *comp_size as usize > data.len() {
+                tracing::warn!("Key block {} exceeds data length, skipping remaining blocks", block_idx);
                 break;
             }
 
@@ -373,7 +426,106 @@ impl MdxDictionary {
             offset += *comp_size as usize;
 
             // Decode block
-            let decompressed = self.decode_block(block_data, *decomp_size as usize)?;
+            let decompressed = self.decode_block(block_data, *decomp_size as usize)
+                .map_err(|e| {
+                    tracing::error!(
+                        "Failed to decode key block {}: comp_size={}, decomp_size={}, first_bytes={:02x?}",
+                        block_idx, comp_size, decomp_size, &block_data[..8.min(block_data.len())]
+                    );
+                    e
+                })?;
+
+            // Parse keys from decompressed data
+            let mut key_offset = 0;
+            for _ in 0..*num_entries {
+                // Read key ID (8 or 4 bytes)
+                if self.number_width == 8 {
+                    if key_offset + 8 > decompressed.len() { break; }
+                    key_id = u64::from_be_bytes(decompressed[key_offset..key_offset+8].try_into().unwrap());
+                    key_offset += 8;
+                } else {
+                    if key_offset + 4 > decompressed.len() { break; }
+                    key_id = u32::from_be_bytes(decompressed[key_offset..key_offset+4].try_into().unwrap()) as u64;
+                    key_offset += 4;
+                }
+
+                // Read key text (null-terminated)
+                let key_start = key_offset;
+                if self.header.encoding.to_uppercase().contains("UTF-16") {
+                    // UTF-16: look for double null bytes
+                    while key_offset + 1 < decompressed.len() {
+                        if decompressed[key_offset] == 0 && decompressed[key_offset + 1] == 0 {
+                            break;
+                        }
+                        key_offset += 2;
+                    }
+                    let key_bytes = &decompressed[key_start..key_offset];
+                    let key = String::from_utf16_lossy(
+                        &key_bytes.chunks(2)
+                            .map(|c| u16::from_le_bytes([c[0], c.get(1).copied().unwrap_or(0)]))
+                            .collect::<Vec<_>>()
+                    );
+                    key_offset += 2; // Skip null terminator
+                    keys.push((key, key_id));
+                } else {
+                    // UTF-8: look for single null byte
+                    while key_offset < decompressed.len() && decompressed[key_offset] != 0 {
+                        key_offset += 1;
+                    }
+                    let key = String::from_utf8_lossy(&decompressed[key_start..key_offset]).to_string();
+                    key_offset += 1; // Skip null terminator
+                    keys.push((key, key_id));
+                }
+            }
+        }
+
+        Ok(keys)
+    }
+
+    /// Decode key blocks with progress callback
+    fn decode_key_blocks_with_progress<F>(
+        &self,
+        data: &[u8],
+        info: &[(u64, u64, u64, String, String)],
+        progress_callback: &mut F,
+    ) -> Result<Vec<(String, u64)>>
+    where
+        F: FnMut(u64, u64, &str),
+    {
+        // Pre-calculate total entries for capacity
+        let total_entries: u64 = info.iter().map(|(n, _, _, _, _)| n).sum();
+        let mut keys = Vec::with_capacity(total_entries as usize);
+        let mut offset = 0;
+        let mut key_id = 0u64;
+        let total_blocks = info.len() as u64;
+
+        for (block_idx, (num_entries, comp_size, decomp_size, _, _)) in info.iter().enumerate() {
+            // Update progress every 10 blocks or so
+            if block_idx % 10 == 0 {
+                progress_callback(
+                    block_idx as u64,
+                    total_blocks,
+                    &format!("Parsing block {}/{}", block_idx, total_blocks)
+                );
+            }
+
+            if offset + *comp_size as usize > data.len() {
+                tracing::warn!("Key block {} exceeds data length, skipping remaining blocks", block_idx);
+                break;
+            }
+
+            let block_data = &data[offset..offset + *comp_size as usize];
+            offset += *comp_size as usize;
+
+            // Decode block
+            let decompressed = self.decode_block(block_data, *decomp_size as usize)
+                .map_err(|e| {
+                    tracing::error!(
+                        "Failed to decode key block {}: comp_size={}, decomp_size={}, first_bytes={:02x?}",
+                        block_idx, comp_size, decomp_size, &block_data[..8.min(block_data.len())]
+                    );
+                    e
+                })?;
 
             // Parse keys from decompressed data
             let mut key_offset = 0;
@@ -423,39 +575,29 @@ impl MdxDictionary {
     }
 
     /// Decode a compressed/encrypted block
+    /// 
+    /// Block format:
+    /// - 4 bytes: compression type (little-endian u32: 0=none, 1=lzo, 2=zlib)
+    /// - 4 bytes: adler32 checksum of uncompressed data (big-endian)
+    /// - remaining: compressed data
     fn decode_block(&self, block: &[u8], decompressed_size: usize) -> Result<Vec<u8>> {
         if block.len() < 8 {
             return Err(AppError::InvalidMdx("Block too short".into()));
         }
 
-        // Block info: compression, encryption
-        let info = u32::from_le_bytes(block[0..4].try_into().unwrap());
-        let compression_method = (info & 0xf) as u8;
-        let encryption_method = ((info >> 4) & 0xf) as u8;
-        let encryption_size = ((info >> 8) & 0xff) as usize;
+        // First 4 bytes: compression type (little-endian)
+        let compression_type = u32::from_le_bytes(block[0..4].try_into().unwrap());
+        let compression_method = (compression_type & 0xff) as u8;
 
-        // Adler32 checksum (used as encryption key if none provided)
-        let adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
+        // Next 4 bytes: Adler32 checksum (big-endian, for verification)
+        let _adler32_bytes: [u8; 4] = block[4..8].try_into().unwrap();
 
         // Block data starts at offset 8
         let data = &block[8..];
 
-        // Determine encryption key
-        let key = self.encrypted_key.as_ref()
-            .map(|k| k.clone())
-            .unwrap_or_else(|| ripemd128(&adler32_bytes).to_vec());
-
-        // Decrypt if needed
-        let decrypted = decrypt_block(
-            data,
-            EncryptionMethod::try_from(encryption_method)?,
-            encryption_size.min(data.len()),
-            &key,
-        )?;
-
-        // Decompress
+        // Decompress based on compression method
         let decompressed = decompress_block(
-            &decrypted,
+            data,
             CompressionMethod::try_from(compression_method)?,
             decompressed_size,
         )?;
@@ -470,37 +612,74 @@ impl MdxDictionary {
         record_info: &[(u64, u64)],
         record_data_offset: u64,
     ) -> Result<Vec<MdxIndex>> {
+        self.build_index_entries_with_progress(keys, record_info, record_data_offset, &mut |_, _, _| {})
+    }
+
+    /// Build index entries from keys and record block info (with progress)
+    fn build_index_entries_with_progress<F>(
+        &self,
+        keys: &[(String, u64)],
+        record_info: &[(u64, u64)],
+        record_data_offset: u64,
+        progress_callback: &mut F,
+    ) -> Result<Vec<MdxIndex>>
+    where
+        F: FnMut(u64, u64, &str),
+    {
+        let total_keys = keys.len() as u64;
         let mut indexes = Vec::with_capacity(keys.len());
         
         // Calculate cumulative offsets for record blocks
-        let mut block_offsets = Vec::with_capacity(record_info.len());
-        let mut offset = record_data_offset;
-        let mut decomp_offset = 0u64;
+        // Each entry: (file_pos, cum_decomp_start, comp_size, decomp_size)
+        let mut block_offsets: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(record_info.len());
+        let mut file_offset = record_data_offset;
+        let mut cum_decomp = 0u64;
         
         for (comp_size, decomp_size) in record_info {
-            block_offsets.push((offset, decomp_offset, *comp_size, *decomp_size));
-            offset += comp_size;
-            decomp_offset += decomp_size;
+            block_offsets.push((file_offset, cum_decomp, *comp_size, *decomp_size));
+            file_offset += comp_size;
+            cum_decomp += decomp_size;
         }
+
+        // Calculate update interval (update ~200 times)
+        let update_interval = (keys.len() / 200).max(1000);
+
+        progress_callback(0, total_keys, "Building index...");
 
         // For each key, find which record block it belongs to
         for i in 0..keys.len() {
-            let (key_text, record_offset) = &keys[i];
-            
-            // Find the block containing this record
-            let mut block_idx = 0;
-            let mut cum_decomp = 0u64;
-            
-            for (j, (_, _, _, decomp_size)) in block_offsets.iter().enumerate() {
-                if *record_offset < cum_decomp + decomp_size {
-                    block_idx = j;
-                    break;
-                }
-                cum_decomp += decomp_size;
+            // Update progress periodically
+            if i % update_interval == 0 {
+                progress_callback(
+                    i as u64, 
+                    total_keys,
+                    &format!("Building index {}/{}...", i, total_keys)
+                );
             }
 
+            let (key_text, record_offset) = &keys[i];
+            
+            // Binary search to find the block containing this record
+            // We want the largest block whose cum_decomp_start <= record_offset
+            let block_idx = match block_offsets.binary_search_by(|b| {
+                // b.1 is cum_decomp_start, b.3 is decomp_size
+                let block_start = b.1;
+                let block_end = b.1 + b.3;
+                
+                if block_end <= *record_offset {
+                    std::cmp::Ordering::Less
+                } else if block_start > *record_offset {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }) {
+                Ok(idx) => idx,
+                Err(idx) => idx.saturating_sub(1),
+            };
+
             if block_idx < block_offsets.len() {
-                let (file_pos, _, comp_size, decomp_size) = block_offsets[block_idx];
+                let (file_pos, cum_decomp, comp_size, decomp_size) = block_offsets[block_idx];
                 let record_start = (*record_offset - cum_decomp) as u32;
                 
                 // Find end position: next key's offset (if in same block) or block end
@@ -532,6 +711,7 @@ impl MdxDictionary {
             }
         }
 
+        progress_callback(total_keys, total_keys, "Index entries built");
         Ok(indexes)
     }
 

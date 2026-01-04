@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, memo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, Moon, Sun, Menu, Book } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -8,7 +8,7 @@ import { useSuggestions } from '@/hooks/useSearch';
 import { useDebounce } from '@/hooks/useDebounce';
 import { cn } from '@/lib/utils';
 
-export function Header() {
+export const Header = memo(function Header() {
   const navigate = useNavigate();
   const { darkMode, toggleDarkMode, sidebarOpen, setSidebarOpen } = useAppStore();
   const [query, setQuery] = useState('');
@@ -117,4 +117,4 @@ export function Header() {
       </div>
     </header>
   );
-}
+});

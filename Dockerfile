@@ -20,7 +20,7 @@ RUN npm run build
 # ============================================
 # 阶段 2: 构建后端
 # ============================================
-FROM rust:1.83-bookworm AS backend-builder
+FROM rust:1.92-bookworm AS backend-builder
 
 WORKDIR /app
 

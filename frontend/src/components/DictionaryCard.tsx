@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, memo } from 'react';
 import { ExternalLink, ChevronDown, ChevronUp } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -10,38 +10,120 @@ interface DictionaryCardProps {
   defaultOpen?: boolean;
 }
 
-export function DictionaryCard({ result, defaultOpen = true }: DictionaryCardProps) {
-  const [isOpen, setIsOpen] = useState(defaultOpen);
-  const contentRef = useRef<HTMLDivElement>(null);
+// 基础样式，用于 Shadow DOM 内部
+const BASE_STYLES = `
+  :host {
+    display: block;
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 0.875rem;
+    line-height: 1.625;
+    color: inherit;
+  }
+  
+  * {
+    box-sizing: border-box;
+  }
+  
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+  
+  a {
+    color: hsl(221.2 83.2% 53.3%);
+    text-decoration: none;
+  }
+  
+  a:hover {
+    text-decoration: underline;
+  }
+  
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.5rem 0;
+  }
+  
+  td, th {
+    border: 1px solid hsl(214.3 31.8% 91.4%);
+    padding: 0.5rem;
+  }
+  
+  .sound-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: 9999px;
+    background: hsl(221.2 83.2% 53.3% / 0.1);
+    cursor: pointer;
+    margin-left: 0.25rem;
+  }
+  
+  .sound-btn:hover {
+    background: hsl(221.2 83.2% 53.3% / 0.2);
+  }
+`;
 
-  // Load dictionary CSS if available
+// Shadow DOM 容器组件
+function ShadowContent({ 
+  html, 
+  cssUrl, 
+  onClick 
+}: { 
+  html: string; 
+  cssUrl?: string;
+  onClick: (e: React.MouseEvent) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const shadowRootRef = useRef<ShadowRoot | null>(null);
+
   useEffect(() => {
-    if (!result.css_url) return;
-
-    const linkId = `dict-css-${result.uuid}`;
-    if (document.getElementById(linkId)) return; // Already loaded
-
-    const link = document.createElement('link');
-    link.id = linkId;
-    link.rel = 'stylesheet';
-    link.href = result.css_url;
-    document.head.appendChild(link);
-
-    // Cleanup on unmount
-    return () => {
-      const existingLink = document.getElementById(linkId);
-      if (existingLink) {
-        existingLink.remove();
+    if (!containerRef.current) return;
+    
+    // 创建 Shadow DOM（只创建一次）
+    if (!shadowRootRef.current) {
+      shadowRootRef.current = containerRef.current.attachShadow({ mode: 'open' });
+    }
+    
+    const shadow = shadowRootRef.current;
+    
+    // 构建 Shadow DOM 内容
+    let styles = `<style>${BASE_STYLES}</style>`;
+    if (cssUrl) {
+      styles += `<link rel="stylesheet" href="${cssUrl}">`;
+    }
+    
+    shadow.innerHTML = `${styles}<div class="dict-content">${html}</div>`;
+    
+    // 添加 sound button 图标
+    const soundLinks = shadow.querySelectorAll('[data-sound-url]');
+    soundLinks.forEach((link) => {
+      if (!link.querySelector('.sound-btn')) {
+        const icon = document.createElement('span');
+        icon.className = 'sound-btn';
+        icon.innerHTML = '🔊';
+        link.appendChild(icon);
       }
-    };
-  }, [result.css_url, result.uuid]);
+    });
+    
+  }, [html, cssUrl]);
 
-  // Handle clicks on special links
-  const handleContentClick = useCallback((e: React.MouseEvent) => {
-    const target = e.target as HTMLElement;
+  // 处理点击事件（需要在 shadow DOM 外层处理）
+  const handleClick = useCallback((e: React.MouseEvent) => {
+    const shadow = shadowRootRef.current;
+    if (!shadow) return;
+    
+    // 获取 Shadow DOM 内的实际目标
+    const composedPath = e.nativeEvent.composedPath();
+    const target = composedPath[0] as HTMLElement;
+    
+    if (!target) return;
     
     // Handle sound links
-    const soundUrl = target.closest('[data-sound-url]')?.getAttribute('data-sound-url');
+    const soundElement = target.closest?.('[data-sound-url]');
+    const soundUrl = soundElement?.getAttribute('data-sound-url');
     if (soundUrl) {
       e.preventDefault();
       const audio = new Audio(soundUrl);
@@ -49,11 +131,11 @@ export function DictionaryCard({ result, defaultOpen = true }: DictionaryCardPro
       return;
     }
 
-    // Handle entry links (navigate to another word)
-    const entryUrl = target.closest('[data-entry-url]')?.getAttribute('data-entry-url');
+    // Handle entry links
+    const entryElement = target.closest?.('[data-entry-url]');
+    const entryUrl = entryElement?.getAttribute('data-entry-url');
     if (entryUrl) {
       e.preventDefault();
-      // Extract word from URL and navigate
       const match = entryUrl.match(/\/lookup\/(.+)$/);
       if (match) {
         window.location.href = `/search/${match[1]}`;
@@ -62,21 +144,17 @@ export function DictionaryCard({ result, defaultOpen = true }: DictionaryCardPro
     }
   }, []);
 
-  // Process content to enhance functionality
-  useEffect(() => {
-    if (!contentRef.current) return;
+  return (
+    <div 
+      ref={containerRef} 
+      onClick={handleClick}
+      style={{ minHeight: '1rem' }}
+    />
+  );
+}
 
-    // Add click handlers for sound buttons
-    const soundLinks = contentRef.current.querySelectorAll('[data-sound-url]');
-    soundLinks.forEach((link) => {
-      const icon = document.createElement('span');
-      icon.className = 'sound-btn ml-1';
-      icon.innerHTML = '🔊';
-      if (!link.querySelector('.sound-btn')) {
-        link.appendChild(icon);
-      }
-    });
-  }, [result.content]);
+export const DictionaryCard = memo(function DictionaryCard({ result, defaultOpen = true }: DictionaryCardProps) {
+  const [isOpen, setIsOpen] = useState(defaultOpen);
 
   return (
     <Card className="mb-4">
@@ -110,15 +188,14 @@ export function DictionaryCard({ result, defaultOpen = true }: DictionaryCardPro
         </CardHeader>
         <CollapsibleContent>
           <CardContent className="pt-0 px-4 pb-4">
-            <div
-              ref={contentRef}
-              className="dict-content"
-              onClick={handleContentClick}
-              dangerouslySetInnerHTML={{ __html: result.content }}
+            <ShadowContent 
+              html={result.content}
+              cssUrl={result.css_url}
+              onClick={() => {}}
             />
           </CardContent>
         </CollapsibleContent>
       </Collapsible>
     </Card>
   );
-}
+});
