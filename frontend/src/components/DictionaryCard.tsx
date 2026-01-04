@@ -69,12 +69,10 @@ const BASE_STYLES = `
 // Shadow DOM 容器组件
 function ShadowContent({ 
   html, 
-  cssUrl, 
-  onClick 
+  cssUrl,
 }: { 
   html: string; 
   cssUrl?: string;
-  onClick: (e: React.MouseEvent) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shadowRootRef = useRef<ShadowRoot | null>(null);
@@ -191,7 +189,6 @@ export const DictionaryCard = memo(function DictionaryCard({ result, defaultOpen
             <ShadowContent 
               html={result.content}
               cssUrl={result.css_url}
-              onClick={() => {}}
             />
           </CardContent>
         </CollapsibleContent>

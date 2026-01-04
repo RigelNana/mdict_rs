@@ -4,9 +4,6 @@ import { Header } from './Header';
 import { useAppStore } from '@/stores/appStore';
 import { cn } from '@/lib/utils';
 
-// 侧边栏宽度 - 与 Sidebar 保持一致
-const SIDEBAR_WIDTH = 288; // 18rem = 288px
-
 export function Layout() {
   const { sidebarOpen, setSidebarOpen } = useAppStore();
 
