@@ -10,6 +10,7 @@ use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod api;
@@ -48,18 +49,50 @@ async fn main() -> anyhow::Result<()> {
         config.mdict_dir.display()
     );
 
+    // Setup frontend static file serving
+    // In production, frontend is at ./frontend/dist
+    // In development, frontend runs separately on vite dev server
+    let frontend_dir = std::path::Path::new("frontend/dist");
+    let serve_frontend = frontend_dir.exists();
+    
+    if serve_frontend {
+        tracing::info!("Serving frontend from {:?}", frontend_dir);
+    } else {
+        tracing::info!("Frontend directory not found, API-only mode");
+    }
+
     // Build router
-    let app = Router::new()
+    let api_router = Router::new()
         .nest("/api", api::router())
-        .with_state(state)
-        .layer(CompressionLayer::new())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        )
-        .layer(TraceLayer::new_for_http());
+        .with_state(state);
+
+    let app = if serve_frontend {
+        // Serve frontend with SPA fallback
+        let serve_dir = ServeDir::new(frontend_dir)
+            .not_found_service(ServeFile::new(frontend_dir.join("index.html")));
+        
+        api_router
+            .fallback_service(serve_dir)
+            .layer(CompressionLayer::new())
+            .layer(
+                CorsLayer::new()
+                    .allow_origin(Any)
+                    .allow_methods(Any)
+                    .allow_headers(Any),
+            )
+            .layer(TraceLayer::new_for_http())
+    } else {
+        // API-only mode (for development)
+        api_router
+            .layer(CompressionLayer::new())
+            .layer(
+                CorsLayer::new()
+                    .allow_origin(Any)
+                    .allow_methods(Any)
+                    .allow_headers(Any),
+            )
+            .layer(TraceLayer::new_for_http())
+    };
 
     // Start server
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
